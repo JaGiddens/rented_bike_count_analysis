@@ -1,0 +1,306 @@
+---
+title: "Stat 425 Final Project"
+author: "Jada Giddens"
+date: "2025-12-10"
+output:
+  pdf_document: default
+  html_document: default
+---
+```{r libraries}
+library(ggplot2)
+library(dplyr)
+library(lmtest)
+library(tidyr)
+library(faraway)
+library(leaps)
+library(MASS)
+library(lubridate)
+library(glmnet)
+library(lars)
+
+```
+
+# Introduction to dataset
+```{r data}
+
+# source: https://archive.ics.uci.edu/dataset/560/seoul+bike+sharing+demand 
+# stat source : https://english.seoul.go.kr/seoul-public-bicycle-soon-to-reach-200-million-rides-averaging-at-20-per-citizen/
+
+dat = read.csv("SeoulBikeData.csv", fileEncoding = "latin1", check.names = FALSE)
+head(dat)
+dim(dat)
+```
+
+
+
+```{r rename}
+dat = dat %>% 
+  rename(
+    bike_count = 'Rented Bike Count',
+    hour = 'Hour',
+    temp = 'Temperature(°C)',
+    humid = 'Humidity(%)',
+    wind_speed = 'Wind speed (m/s)',
+    vis = 'Visibility (10m)',
+    dew_point = 'Dew point temperature(°C)',
+    solar_rad = 'Solar Radiation (MJ/m2)',
+    rain = 'Rainfall(mm)', 
+    snow = 'Snowfall (cm)',
+    shop_open = 'Functioning Day') %>% 
+  filter(bike_count > 0) %>% 
+  dplyr::select(-c('shop_open'))
+```
+
+```{r train/split}
+library(lubridate)
+
+# Convert to Date
+dat$Date <- as.Date(dat$Date, format = "%d/%m/%Y")
+
+# Extract month
+dat$Month <- as.numeric(format(dat$Date, "%m"))
+
+# Use months 5 and 11 as test
+test <- dat[dat$Month %in% c(5, 11), ]
+train <- dat[!dat$Month %in% c(5, 11), ]
+
+dat = dat %>% 
+  dplyr::select(-c(Date))
+
+test = test %>% 
+  dplyr::select(-c(Date))
+
+```
+
+
+
+```{r t/t}
+dat$Seasons  <- factor(dat$Seasons, levels = c("Winter", "Spring", "Summer", "Autumn"))
+
+dat$Holiday <- factor(dat$Holiday, levels = c("No Holiday", "Holiday"))
+
+n <- nrow(dat)
+train_size <- floor(0.8 * n)
+
+test  <- dat[(train_size+1):n, ]
+dat <- dat[1:train_size, ]
+
+
+```
+
+
+
+```{r outlier test}
+mod = lm(bike_count ~., data = dat)
+
+cutoff = abs(qt(0.05/(2*dim(dat)[1]) , mod$df.residual-1))
+rstud = rstudent(mod)
+
+plot(abs(rstud) ~ fitted(mod), pch = 19, col = "blue",
+     xlab = "Fitted Value", ylab = "Studenized Residual")
+abline(h = cutoff, lty = 2)
+
+dat[which(abs(rstud)>cutoff),]
+dat = dat[-c(which(abs(rstud)>cutoff)),]
+
+```
+
+```{r cooks distance}
+
+cook = cooks.distance(mod)
+cutoff = 4/ nrow(dat)
+halfnorm(cook, labs = row.names(dat), ylab= "Cooks Distance")
+abline(h = cutoff, lty = 2)
+dat = dat[-c(which(cook>cutoff)),]
+dim(dat)
+
+```
+
+
+
+```{r multicollinearity conditional number}
+# refit the model with no outliers/influencial points
+
+mod = lm(bike_count ~., data = dat)
+# computing z scores 
+x = model.matrix(mod)[, -1]
+
+
+# drop any missing numbers
+x = x - matrix(apply(x, 2, mean), dim(x)[1], dim(x)[2], byrow=TRUE)
+x = x / matrix(apply(x, 2, sd), dim(x)[1], dim(x)[2], byrow=TRUE)
+
+apply(x, 2, mean)
+
+
+# checking the variance to ensure standardization works 
+apply(x, 2, var)
+
+# compute eigenvalues
+e = eigen(t(x) %*% x)
+sqrt(e$val[1] / e$val)
+
+```
+
+```{r collinerity VIF}
+sumary(mod) # -> no initial sign of multi collinearity
+round(vif(mod), dig = 2)
+```
+
+
+```{r vif 2}
+mod = lm(bike_count ~hour+temp+humid+wind_speed+vis+solar_rad+rain+snow+Seasons+Holiday , data = dat) 
+round(vif(mod), dig = 2)
+```
+
+
+```{r mod diag}
+par(mfrow = c(2, 2))
+plot(mod)
+```
+
+```{r box cox}
+boxcox(mod)
+bptest(mod)
+```
+
+```{r box cox transformation}
+# new mod to do diag 
+mod = lm(sqrt(bike_count) ~hour+temp+humid+wind_speed+vis+solar_rad+rain+snow+Seasons+Holiday , data = dat)
+sumary(mod)
+
+par(mfrow = c(2, 2))
+plot(mod)
+boxcox(mod)
+bptest(mod)
+```
+
+```{r factor}
+# factor
+dat$holiday = ifelse(dat$Holiday == "Yes", 1, 0)
+dat$Seasons = as.factor(dat$Seasons)
+
+dat$s_winter = ifelse(dat$Seasons == "Winter", 1, 0)
+dat$s_spring  = ifelse(dat$Seasons == "Spring", 1, 0)
+dat$s_summer  = ifelse(dat$Seasons == "Summer", 1, 0)
+
+test$holiday = ifelse(test$Holiday == "Yes", 1, 0)
+test$Seasons = as.factor(test$Seasons)
+
+test$s_winter = ifelse(test$Seasons == "Winter", 1, 0)
+test$s_spring  = ifelse(test$Seasons == "Spring", 1, 0)
+test$s_summer  = ifelse(test$Seasons == "Summer", 1, 0)
+
+dat = dat %>% 
+  mutate(
+    sqrt_bike_count = sqrt(bike_count)
+  )
+
+test = test %>% 
+  mutate(
+    sqrt_bike_count = sqrt(bike_count)
+  )
+
+```
+
+
+```{r split}
+x_train = dat[,c('hour','temp','humid','wind_speed','vis','solar_rad','rain','snow', 's_winter', 's_spring','s_summer','holiday')]
+y_train = dat$sqrt_bike_count
+
+x_test = test[,c('hour','temp','humid','wind_speed','vis','solar_rad','rain','snow', 's_winter', 's_spring','s_summer','holiday')]
+y_test = test$sqrt_bike_count
+
+```
+
+
+```{r lasso}
+modlasso<-lars(as.matrix(x_train),dat$sqrt_bike_count)
+plot(modlasso)
+```
+
+```{r lasso 2}
+cvmodlasso = cv.lars(as.matrix(x_train),dat$sqrt_bike_count)
+sv = cvmodlasso$index[which.min(cvmodlasso$cv)]
+predict(modlasso,s=sv,type="coef",mode="fraction")$coef
+```
+
+```{r lasso 3}
+fit_lasso = cv.glmnet(as.matrix(x_train), y_train, alpha = 1)
+fit_ridge = cv.glmnet(as.matrix(x_train), y_train, alpha = 0)
+
+as.matrix(coef(fit_lasso, s = "lambda.min"))
+as.matrix(coef(fit_ridge, s = "lambda.min"))
+```
+
+```{r compare}
+# store coefficients for comparison
+lasso_coefs = as.matrix(coef(fit_lasso, s = "lambda.min"))
+ridge_coefs = as.matrix(coef(fit_ridge, s = "lambda.min"))
+
+# compare side by side
+comparison = cbind(Lasso = lasso_coefs, Ridge = ridge_coefs)
+print(comparison)
+
+# count non-zero coefficients in Lasso
+cat("Non-zero Lasso coefficients:", sum(lasso_coefs != 0) - 1, "\n") # -1 for intercept
+
+# make predictions and compare performance
+lasso_pred = predict(fit_lasso, newx = as.matrix(x_test), s = "lambda.min")
+ridge_pred = predict(fit_ridge, newx = as.matrix(x_test), s = "lambda.min")
+
+# calculate RMSE
+lasso_rmse = sqrt(mean((y_test - lasso_pred)^2))
+ridge_rmse =  sqrt(mean((y_test - ridge_pred)^2))
+
+cat("Lasso RMSE:", lasso_rmse, "\n")
+cat("Ridge RMSE:", ridge_rmse, "\n")
+```
+
+```{r ols}
+mod = lm(sqrt_bike_count~hour+temp+humid+wind_speed+vis+solar_rad+rain+snow+s_winter+s_spring+s_summer+holiday, data = dat)
+
+# get coefficients
+ols_coefs <- as.matrix(coef(mod))
+ols_pred <- suppressWarnings(
+  predict(mod, newdata = as.data.frame(x_test))
+)
+ols_rmse <- sqrt(mean((y_test - ols_pred)^2))
+
+# compare models
+cat("OLS RMSE:   ", ols_rmse, "\n")
+cat("Lasso RMSE: ", lasso_rmse, "\n")
+cat("Ridge RMSE: ", ridge_rmse, "\n")
+ols_coefs
+
+
+```
+
+```{r eg}
+ols_model <- step(lm(y_train ~ ., data = as.data.frame(x_train)), 
+                  trace = 0)
+summary(ols_model)
+```
+
+```{r results}
+# comprehensive comparison
+results <- data.frame(
+  Model = c("OLS", "Lasso", "Ridge"),
+  Train_Adj_R2 = c(
+    summary(ols_model)$adj.r.squared,
+    NA,
+    NA
+  ),
+  Test_R2 = c(
+    cor(y_test, ols_pred)^2,
+    cor(y_test, lasso_pred)^2,
+    cor(y_test, ridge_pred)^2
+  ),
+  Test_RMSE = c(ols_rmse, lasso_rmse, ridge_rmse)
+)
+print(results)
+sumary(mod)
+```
+
+
+
